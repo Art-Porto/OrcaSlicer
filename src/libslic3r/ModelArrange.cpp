@@ -20,10 +20,14 @@
 #include "Geometry.hpp"
 #include "TriangleSelector.hpp"
 #include "AABBMesh.hpp"
+#include "ClipperUtils.hpp"
+#include "TriangleMeshSlicer.hpp"
 #include "libslic3r.h"
 #include "admesh/stl.h"
+#include <array>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 namespace Slic3r {
@@ -283,19 +287,9 @@ static Points tree_trunks_beside(ModelObject &object, const DynamicPrintConfig &
     return beside;
 }
 
-// Sorts the points support holds up by what is under them. Support for a point over the object stands on it, or, for
-// tree support, may come down beside it.
-static SupportFootprint place_support(ModelObject &object, const Geometry::Transformation &frame, std::vector<Vec3d> held, double above_bed)
+// The object's parts in the frame of the arrange polygon.
+static indexed_triangle_set model_parts(const ModelObject &object, const Geometry::Transformation &frame)
 {
-    SupportFootprint support;
-    support.needed = !held.empty();
-    if (held.empty())
-        return support;
-    std::sort(held.begin(), held.end(), [](const Vec3d &a, const Vec3d &b) {
-        return std::lexicographical_compare(a.data(), a.data() + 3, b.data(), b.data() + 3);
-    });
-    held.erase(std::unique(held.begin(), held.end()), held.end());
-
     indexed_triangle_set parts;
     for (const ModelVolume *volume : object.volumes) {
         if (!volume->is_model_part())
@@ -312,6 +306,84 @@ static SupportFootprint place_support(ModelObject &object, const Geometry::Trans
                 std::swap(parts.indices.back()[1], parts.indices.back()[2]);
         }
     }
+    return parts;
+}
+
+// Tree support drops a cluster of overhangs that, a line width taken off its sides, is narrower than two line widths
+// along X or Y, unless part of it is over 3 mm from the layer under it (TreeSupport::detect_overhangs()): such as the
+// rounded bottom edge of an object, or slivers of faces. Each face is given above the first layer, and the faces of the
+// clusters kept are left.
+static void drop_small_overhangs(std::vector<std::vector<Vec3d>> &faces, const indexed_triangle_set &parts, double line_width)
+{
+    const auto on_bed = [](const std::vector<Vec3d> &face) {
+        Polygon poly;
+        for (const Vec3d &pt : face)
+            poly.points.emplace_back(scaled(pt.x()), scaled(pt.y()));
+        poly.make_counter_clockwise();
+        return poly;
+    };
+    Polygons projections;
+    for (const std::vector<Vec3d> &face : faces)
+        projections.emplace_back(on_bed(face));
+    const ExPolygons clusters = union_ex(projections);
+    const coord_t    width    = scaled(line_width);
+    // The faces of a cluster, by the cluster their middle falls in. A sliver too thin to leave a cluster falls in none.
+    std::vector<std::vector<size_t>> members(clusters.size());
+    std::vector<ExPolygons>          grown;
+    std::vector<BoundingBox>         boxes;
+    for (const ExPolygon &cluster : clusters) {
+        grown.emplace_back(offset_ex(cluster, float(SCALED_EPSILON)));
+        boxes.emplace_back(get_extents(grown.back()));
+    }
+    for (size_t i = 0; i < faces.size(); ++i) {
+        if (projections[i].area() <= 0.)
+            continue;
+        const Point middle = projections[i].centroid();
+        for (size_t j = 0; j < clusters.size(); ++j)
+            if (boxes[j].contains(middle) &&
+                std::any_of(grown[j].begin(), grown[j].end(), [&middle](const ExPolygon &area) { return area.contains(middle); })) {
+                members[j].push_back(i);
+                break;
+            }
+    }
+    std::vector<bool> kept(faces.size(), false);
+    for (size_t j = 0; j < clusters.size(); ++j) {
+        if (members[j].empty())
+            continue;
+        const Point size = get_extents(offset_ex(clusters[j], -float(width))).size();
+        if (size.x() < 2 * width || size.y() < 2 * width) {
+            // Kept as a cantilever when part of it is over 3 mm from what is just under its lowest face.
+            double low = std::numeric_limits<double>::max();
+            for (size_t i : members[j])
+                for (const Vec3d &pt : faces[i])
+                    low = std::min(low, pt.z());
+            const ExPolygons under = slice_mesh_ex(parts, { float(low - 0.01) }).front();
+            if (diff_ex(ExPolygons{ clusters[j] }, offset_ex(under, float(scaled(3.)))).empty())
+                continue;
+        }
+        for (size_t i : members[j])
+            kept[i] = true;
+    }
+    std::vector<std::vector<Vec3d>> left;
+    for (size_t i = 0; i < faces.size(); ++i)
+        if (kept[i])
+            left.push_back(std::move(faces[i]));
+    faces = std::move(left);
+}
+
+// Sorts the points support holds up by what is under them. Support for a point over the object stands on it, or, for
+// tree support, may come down beside it.
+static SupportFootprint place_support(const indexed_triangle_set &parts, std::vector<Vec3d> held, double above_bed)
+{
+    SupportFootprint support;
+    support.needed = !held.empty();
+    if (held.empty())
+        return support;
+    std::sort(held.begin(), held.end(), [](const Vec3d &a, const Vec3d &b) {
+        return std::lexicographical_compare(a.data(), a.data() + 3, b.data(), b.data() + 3);
+    });
+    held.erase(std::unique(held.begin(), held.end()), held.end());
+
     const AABBMesh mesh(parts);
     for (const Vec3d &pt : held) {
         // Cast from just under the point, not to hit the face it is on, to the first face under it that isn't a wall: a
@@ -374,9 +446,10 @@ static SupportFootprint instance_support(ModelObject &object, const ModelInstanc
     // Nothing gets support within the first layer.
     const ConfigOptionFloat *first_layer = config.option<ConfigOptionFloat>("initial_layer_print_height");
     const double above_bed = (first_layer != nullptr ? first_layer->value : 0.) + EPSILON;
+    const indexed_triangle_set parts = model_parts(object, frame);
     // Manual support is only generated on enforcers.
     if (!is_auto(support_type))
-        return place_support(object, frame, std::move(held), above_bed);
+        return place_support(parts, std::move(held), above_bed);
     int threshold_deg = object_int("support_threshold_angle");
     if (threshold_deg == 0) {
         // Normal support then goes by the threshold overlap, which no angle stands for. Tree support takes 30 degrees.
@@ -386,6 +459,19 @@ static SupportFootprint instance_support(ModelObject &object, const ModelInstanc
     }
     const double cos_threshold = std::cos(Geometry::deg2rad(double(threshold_deg)));
 
+    // The overhangs flatter than the threshold angle, each face cut to what is above the first layer.
+    std::vector<std::vector<Vec3d>> overhangs;
+    const auto                      above_first_layer = [above_bed](const std::array<Vec3d, 3> &face) {
+        std::vector<Vec3d> cut;
+        for (int i = 0; i < 3; ++i) {
+            const Vec3d &a = face[i], &b = face[(i + 1) % 3];
+            if (a.z() >= above_bed)
+                cut.push_back(a);
+            if ((a.z() < above_bed) != (b.z() < above_bed))
+                cut.push_back(a + (b - a) * ((above_bed - a.z()) / (b.z() - a.z())));
+        }
+        return cut;
+    };
     for (const ModelVolume *volume : object.volumes) {
         if (!volume->is_model_part())
             continue;
@@ -395,9 +481,17 @@ static SupportFootprint instance_support(ModelObject &object, const ModelInstanc
         std::vector<Vec3d> pts(its.vertices.size());
         for (size_t i = 0; i < pts.size(); ++i)
             pts[i] = trafo * its.vertices[i].cast<double>();
-        // A vertex of a face looking down, with no neighbor below it, is where an island starts in the air: both
-        // support types hold up such a sharp tail whatever the slope around it.
-        std::vector<bool> has_lower(pts.size(), false), on_face_looking_down(pts.size(), false);
+        // A vertex of a face looking down, on a flat run of edges none of which has a neighbor below it, is where an
+        // island starts in the air: both support types hold up such a sharp tail whatever the slope around it. The outer
+        // edge of a step is on a run that goes on to the wall under the step.
+        std::vector<bool>   has_lower(pts.size(), false), on_face_looking_down(pts.size(), false);
+        std::vector<size_t> run(pts.size());
+        std::iota(run.begin(), run.end(), size_t(0));
+        const auto run_of = [&run](size_t i) {
+            while (run[i] != i)
+                i = run[i] = run[run[i]];
+            return i;
+        };
         for (const stl_triangle_vertex_indices &face : its.indices) {
             Vec3d normal = (pts[face[1]] - pts[face[0]]).cross(pts[face[2]] - pts[face[0]]);
             if (mirrored)
@@ -407,24 +501,55 @@ static SupportFootprint instance_support(ModelObject &object, const ModelInstanc
                 continue;
             const double top = std::max({ pts[face[0]].z(), pts[face[1]].z(), pts[face[2]].z() });
             if (top > above_bed && -normal.z() > cos_threshold * area2)
-                // An overhang flatter than the threshold angle.
-                for (int i = 0; i < 3; ++i)
-                    holds_up(pts[face[i]]);
+                overhangs.push_back(above_first_layer({ pts[face[0]], pts[face[1]], pts[face[2]] }));
             for (int i = 0; i < 3; ++i) {
                 const int a = face[i], b = face[(i + 1) % 3];
                 if (pts[b].z() < pts[a].z() - EPSILON)
                     has_lower[a] = true;
                 if (pts[a].z() < pts[b].z() - EPSILON)
                     has_lower[b] = true;
+                if (std::abs(pts[a].z() - pts[b].z()) <= EPSILON)
+                    run[run_of(a)] = run_of(b);
                 if (normal.z() < -EPSILON * area2)
                     on_face_looking_down[a] = true;
             }
         }
+        std::vector<bool> run_has_lower(pts.size(), false);
         for (size_t i = 0; i < pts.size(); ++i)
-            if (!has_lower[i] && on_face_looking_down[i] && pts[i].z() > above_bed)
+            if (has_lower[i])
+                run_has_lower[run_of(i)] = true;
+        for (size_t i = 0; i < pts.size(); ++i)
+            if (!run_has_lower[run_of(i)] && on_face_looking_down[i] && pts[i].z() > above_bed)
                 holds_up(pts[i]);
     }
-    return place_support(object, frame, std::move(held), above_bed);
+    if (is_tree(support_type)) {
+        if (const ConfigOptionBool *remove = object.get_config_value<ConfigOptionBool>(config, "support_remove_small_overhang");
+            remove != nullptr && remove->value) {
+            // Tree support measures overhangs by the line width (TreeSupport::detect_overhangs()).
+            const auto *nozzle = config.option<ConfigOptionFloats>("nozzle_diameter");
+            const auto *width  = object.get_config_value<ConfigOptionFloatOrPercent>(config, "line_width");
+            if (nozzle != nullptr && !nozzle->values.empty() && width != nullptr)
+                drop_small_overhangs(overhangs, parts, width->get_abs_value(nozzle->get_at(0)));
+        }
+        // Slim, strong and hybrid tree support hold up an island of the first layer no wider than 6 mm along X or Y as
+        // a sharp tail, whatever stands on it (TreeSupport::detect_overhangs()). Its size is taken as the instance is
+        // turned now.
+        if (!organic_tree_support(object, config)) {
+            const std::vector<ExPolygons> first_layer_islands = slice_mesh_ex(parts, { float(above_bed / 2.) });
+            for (const ExPolygon &island : first_layer_islands.front()) {
+                Polygon turned = island.contour;
+                turned.rotate(instance.get_rotation().z());
+                const Point size = turned.bounding_box().size();
+                if (size.x() <= scaled(6.) || size.y() <= scaled(6.))
+                    for (const Point &pt : island.contour.points)
+                        holds_up(Vec3d(unscaled(pt.x()), unscaled(pt.y()), above_bed));
+            }
+        }
+    }
+    for (const std::vector<Vec3d> &face : overhangs)
+        for (const Vec3d &pt : face)
+            holds_up(pt);
+    return place_support(parts, std::move(held), above_bed);
 }
 
 ArrangePolygon get_instance_arrange_poly(ModelInstance* instance, const Slic3r::DynamicPrintConfig& config)

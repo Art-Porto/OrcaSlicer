@@ -1445,6 +1445,89 @@ TEST_CASE("Arrange leaves room for organic trunks too far apart to merge on both
     check_extent(ap, 0., 200., -room, 40. + room);
 }
 
+TEST_CASE("Arrange leaves room for hybrid tree support around a narrow first layer", "[Arrange][Support]")
+{
+    // Slim, strong and hybrid tree support hold up an island of the first layer no wider than 6 mm along X or Y, with
+    // nothing over the threshold angle: the first layer of its trunk reaches 12 mm with the automatic brim. Organic tree
+    // support doesn't, nor does either around a wider island.
+    const double width = GENERATE(4., 20.);
+    const double depth = GENERATE(4., 20.);
+    const std::string support_style = GENERATE("tree_hybrid", "default");
+    INFO("width = " << width << ", depth = " << depth << ", support_style = " << support_style);
+    const ArrangePolygon ap = support_arrange_poly({ make_cube(width, depth, 4.) }, "tree(auto)", { { "support_style", support_style } });
+    const double room = support_style == "tree_hybrid" && std::min(width, depth) <= 6. ? 12. - 1. : 0.;
+    check_support_margin(ap, 1., false);
+    check_extent(ap, -room, width + room, -room, depth + room);
+}
+
+// One mesh: a profile on the XZ plane, which every point of is seen from its center, drawn depth mm along Y.
+static TriangleMesh profile_along_y(const std::vector<Vec2d> &profile, const Vec2d &center, double depth)
+{
+    indexed_triangle_set its;
+    const int n = int(profile.size());
+    for (const double y : { 0., depth }) {
+        for (const Vec2d &pt : profile)
+            its.vertices.emplace_back(float(pt.x()), float(y), float(pt.y()));
+        its.vertices.emplace_back(float(center.x()), float(y), float(center.y()));
+    }
+    // Each face looks away from the center line, or along Y on the ends.
+    const auto add = [&its, &center](int a, int b, int c, const Vec3f &out) {
+        const Vec3f &pa = its.vertices[a], &pb = its.vertices[b], &pc = its.vertices[c];
+        if ((pb - pa).cross(pc - pa).dot(out) < 0.f)
+            std::swap(b, c);
+        its.indices.emplace_back(a, b, c);
+    };
+    for (int i = 0; i < n; ++i) {
+        const int    j   = (i + 1) % n;
+        const Vec2d  mid = (profile[i] + profile[j]) / 2. - center;
+        const Vec3f  out(float(mid.x()), 0.f, float(mid.y()));
+        add(i, j, n + 1 + j, out);
+        add(i, n + 1 + j, n + 1 + i, out);
+        add(n, i, j, -Vec3f::UnitY());
+        add(2 * n + 1, n + 1 + i, n + 1 + j, Vec3f::UnitY());
+    }
+    return TriangleMesh(its);
+}
+
+// A 20 mm block standing on a 0.4 mm slab 0.2 mm narrower on its X sides, in one mesh: the bottom of the block looks
+// straight down, 0.4 mm above the bed, in bands too narrow for tree support.
+static TriangleMesh block_over_narrow_slab()
+{
+    return profile_along_y({ { 0.2, 0. }, { 19.8, 0. }, { 19.8, 0.4 }, { 20., 0.4 }, { 20., 20. }, { 0., 20. }, { 0., 0.4 }, { 0.2, 0.4 } },
+                           { 10., 10. }, 20.);
+}
+
+TEST_CASE("Arrange gives no room to an overhang too small for tree support", "[Arrange][Support]")
+{
+    // Taking the 0.42 mm line width off the sides of a 0.2 mm band leaves nothing: tree support drops it, unless it is
+    // told to keep small overhangs.
+    const std::string support_style = GENERATE("tree_hybrid", "default");
+    const std::string remove_small  = GENERATE("1", "0");
+    INFO("support_style = " << support_style << ", support_remove_small_overhang = " << remove_small);
+    const ArrangePolygon ap = support_arrange_poly({ block_over_narrow_slab() }, "tree(auto)",
+                                                   { { "support_style", support_style }, { "line_width", "0.42" },
+                                                     { "nozzle_diameter", "0.4" }, { "support_remove_small_overhang", remove_small } });
+    check_support_margin(ap, 1., false);
+    if (remove_small == "1")
+        check_extent(ap, 0., 20., 0., 20.);
+    else
+        CHECK(unscaled(ap.poly.contour.bounding_box().size().x()) > 20. + 1.);
+}
+
+TEST_CASE("Arrange leaves room for tree support under a narrow arm reaching far out", "[Arrange][Support]")
+{
+    // A 1 mm thick plate in one mesh: a 10 mm column, and an arm 10 mm above the bed that reaches 10 mm past it toward
+    // +X. The bottom of the arm is too narrow to keep once the 0.42 mm line width is taken off its sides, but its end is
+    // over 3 mm from the column under it.
+    const TriangleMesh plate = profile_along_y({ { 0., 0. }, { 10., 0. }, { 10., 10. }, { 20., 10. }, { 20., 11. }, { 10., 11. }, { 10., 20. }, { 0., 20. } },
+                                               { 5., 10.5 }, 1.);
+    const ArrangePolygon ap = support_arrange_poly({ plate }, "tree(auto)",
+                                                   { { "line_width", "0.42" }, { "nozzle_diameter", "0.4" },
+                                                     { "support_remove_small_overhang", "1" } });
+    check_support_margin(ap, 1., false);
+    CHECK_THAT(unscaled(ap.poly.contour.bounding_box().max.x()), Catch::Matchers::WithinAbs(20. + support_room("tree(auto)"), 0.01));
+}
+
 TEST_CASE("Arrange keeps the normal support margin when the threshold angle is zero", "[Arrange][Support]")
 {
     // At 0 degrees normal support goes by the threshold overlap instead, which no angle stands for, while tree
