@@ -1471,7 +1471,7 @@ static TriangleMesh profile_along_y(const std::vector<Vec2d> &profile, const Vec
         its.vertices.emplace_back(float(center.x()), float(y), float(center.y()));
     }
     // Each face looks away from the center line, or along Y on the ends.
-    const auto add = [&its, &center](int a, int b, int c, const Vec3f &out) {
+    const auto add = [&its](int a, int b, int c, const Vec3f &out) {
         const Vec3f &pa = its.vertices[a], &pb = its.vertices[b], &pc = its.vertices[c];
         if ((pb - pa).cross(pc - pa).dot(out) < 0.f)
             std::swap(b, c);
