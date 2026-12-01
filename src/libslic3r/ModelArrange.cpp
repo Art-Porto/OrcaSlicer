@@ -347,21 +347,40 @@ static void drop_small_overhangs(std::vector<std::vector<Vec3d>> &faces, const i
             }
     }
     std::vector<bool> kept(faces.size(), false);
+    // A small cluster is kept as a cantilever when part of it is over 3 mm from what is just under its lowest face. A
+    // textured mesh has many of them: the parts are sliced once, under all of them.
+    std::vector<size_t> small;
+    std::vector<float>  heights;
     for (size_t j = 0; j < clusters.size(); ++j) {
         if (members[j].empty())
             continue;
         const Point size = get_extents(offset_ex(clusters[j], -float(width))).size();
         if (size.x() < 2 * width || size.y() < 2 * width) {
-            // Kept as a cantilever when part of it is over 3 mm from what is just under its lowest face.
             double low = std::numeric_limits<double>::max();
             for (size_t i : members[j])
                 for (const Vec3d &pt : faces[i])
                     low = std::min(low, pt.z());
-            const ExPolygons under = slice_mesh_ex(parts, { float(low - 0.01) }).front();
-            if (diff_ex(ExPolygons{ clusters[j] }, offset_ex(under, float(scaled(3.)))).empty())
-                continue;
+            small.push_back(j);
+            heights.push_back(float(low - 0.01));
+            continue;
         }
         for (size_t i : members[j])
+            kept[i] = true;
+    }
+    std::vector<float> zs = heights;
+    std::sort(zs.begin(), zs.end());
+    zs.erase(std::unique(zs.begin(), zs.end()), zs.end());
+    const std::vector<ExPolygons> slices = zs.empty() ? std::vector<ExPolygons>{} : slice_mesh_ex(parts, zs);
+    const coord_t                 reach  = scaled(3.);
+    for (size_t k = 0; k < small.size(); ++k) {
+        const ExPolygon  &cluster = clusters[small[k]];
+        const ExPolygons &under   = slices[std::lower_bound(zs.begin(), zs.end(), heights[k]) - zs.begin()];
+        // Only what is near the cluster can cover it: the mitered corners of the offset reach three times as far.
+        BoundingBox around = get_extents(cluster);
+        around.offset(coord_t(DefaultMiterLimit * reach) + SCALED_EPSILON);
+        if (diff_ex(ExPolygons{ cluster }, offset_ex(intersection_ex(under, Polygons{ around.polygon() }), float(reach))).empty())
+            continue;
+        for (size_t i : members[small[k]])
             kept[i] = true;
     }
     std::vector<std::vector<Vec3d>> left;
