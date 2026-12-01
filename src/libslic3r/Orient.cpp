@@ -1,6 +1,7 @@
 #include "Orient.hpp"
 #include "Geometry.hpp"
 #include <Eigen/Core>
+#include <Eigen/Eigenvalues>
 #include <ios>
 #include <iomanip>
 #include "TriangleMesh.hpp"
@@ -134,7 +135,9 @@ public:
 
     Vec3d process()
     {
-        orientations = { { 0,0,-1 } }; // original orientation
+        // The candidates must not depend on the rotation the part starts with, so neither the current
+        // orientation nor directions fixed in the world are among them.
+        orientations.clear();
 
         area_cumulation_accurate(face_normals, normals_quantize, areas, 10);
 
@@ -308,15 +311,45 @@ public:
             BOOST_LOG_TRIVIAL(debug) << align_counts[i].second.second.transpose() << ", area: " << align_counts[i].second.first[1];
         }
     }
+    // Principal axes of the mesh (area weighted covariance of the facet centers), as the columns of the matrix.
+    // They turn with the part, so directions built on them do not change with the starting rotation.
+    Matrix3d principal_axes() const
+    {
+        const indexed_triangle_set &its = mesh->its;
+        Vec3d  mean = Vec3d::Zero();
+        double total = 0;
+        std::vector<Vec3d> centers(its.indices.size());
+        for (size_t i = 0; i < its.indices.size(); ++i) {
+            const stl_triangle_vertex_indices &f = its.indices[i];
+            centers[i] = (its.vertices[f(0)] + its.vertices[f(1)] + its.vertices[f(2)]).cast<double>() / 3.;
+            mean += double(areas(i)) * centers[i];
+            total += areas(i);
+        }
+        if (total <= 0)
+            return Matrix3d::Identity();
+        mean /= total;
+        Matrix3d covariance = Matrix3d::Zero();
+        for (size_t i = 0; i < centers.size(); ++i) {
+            const Vec3d d = centers[i] - mean;
+            covariance += double(areas(i)) * d * d.transpose();
+        }
+        Eigen::SelfAdjointEigenSolver<Matrix3d> solver(covariance / total);
+        return solver.eigenvectors();
+    }
+
+    // The 6 axes and 12 diagonals of the principal axes of the part. The set is the same whatever the
+    // order and the sign of the axes.
     void add_supplements()
     {
+        const Matrix3f axes = principal_axes().cast<float>();
         std::vector<Vec3f> vecs = { {0, 0, -1} ,{0.70710678, 0, -0.70710678},{0, 0.70710678, -0.70710678},
             {-0.70710678, 0, -0.70710678},{0, -0.70710678, -0.70710678},
             {1, 0, 0},{0.70710678, 0.70710678, 0},{0, 1, 0},{-0.70710678, 0.70710678, 0},
             {-1, 0, 0},{-0.70710678, -0.70710678, 0},{0, -1, 0},{0.70710678, -0.70710678, 0},
             {0.70710678, 0, 0.70710678},{0, 0.70710678, 0.70710678},
             {-0.70710678, 0, 0.70710678},{0, -0.70710678, 0.70710678},{0, 0, 1} };
-        orientations.insert(orientations.end(), vecs.begin(), vecs.end());
+        for (const Vec3f &v : vecs)
+            orientations.emplace_back(axes * v);
     }
 
     /// <summary>
@@ -624,14 +657,19 @@ void orient(OrientMeshs &      arrangables,
 
 void orient(ModelObject* obj)
 {
+    // The mesh has the instances' transformations applied, so the rotation goes on top of them (as in the
+    // GUI), not into the volumes, which the instance rotation would then turn again.
     auto m = obj->mesh();
     AutoOrienter orienter(&m);
     Vec3d orientation = orienter.process();
     Vec3d axis;
     double angle;
-    Geometry::rotation_from_two_vectors(orientation, { 0,0,1 }, axis, angle);
+    Matrix3d rotation_matrix;
+    Geometry::rotation_from_two_vectors(orientation, { 0,0,1 }, axis, angle, &rotation_matrix);
 
-    obj->rotate(angle, axis);
+    for (ModelInstance* instance : obj->instances)
+        instance->rotate(rotation_matrix);
+    obj->invalidate_bounding_box();
     obj->ensure_on_bed();
 }
 
