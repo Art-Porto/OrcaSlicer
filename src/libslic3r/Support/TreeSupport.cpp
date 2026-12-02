@@ -8,6 +8,7 @@
 #include <map>
 #include <list>
 #include <cstdlib>
+#include <cstdio>
 #include <cmath>
 #include <deque>
 #include <iterator>
@@ -3850,6 +3851,27 @@ void TreeSupport::generate_contact_points()
 
                 for (auto &overhang : overhangs_regular) {
                     bool add_interface = area(overhang) > minimum_roof_area && !is_sharp_tail;
+                    {   // PROTOTYPE (not for merge): ORCA_ROOF_PROTO bit 1 = sum neighbouring pieces, 2 = threshold of one line width squared, 4 = sharp tails too
+                        static const int proto = [] { const char* e = std::getenv("ORCA_ROOF_PROTO"); return e ? std::atoi(e) : 0; }();
+                        static const bool log_roof = std::getenv("ORCA_ROOF_LOG") != nullptr;
+                        const double own_area = area(overhang);
+                        double cluster_area = own_area;
+                        if (proto & 1 || log_roof) {
+                            const ExPolygons grown = offset_ex(overhang, scale_(0.8));
+                            cluster_area = 0;
+                            for (const ExPolygon& q : layer->loverhangs)
+                                if (!intersection_ex(grown, ExPolygons{q}).empty())
+                                    cluster_area += area(q);
+                        }
+                        const double min_area = (proto & 2) ? SQ(scaled<double>(0.45)) : minimum_roof_area;
+                        const double used_area = (proto & 1) ? cluster_area : own_area;
+                        const bool proto_interface = used_area > min_area && (!is_sharp_tail || (proto & 4));
+                        if (log_roof && layer_nr < 90)
+                            std::fprintf(stderr, "ROOF layer=%zu z=%.3f type=%d sharp=%d own_mm2=%.3f cluster_mm2=%.3f base_if=%d proto_if=%d
+", layer_nr, bottom_z, int(overhang_type), int(is_sharp_tail), own_area * SCALING_FACTOR * SCALING_FACTOR, cluster_area * SCALING_FACTOR * SCALING_FACTOR, int(add_interface), int(proto_interface));
+                        if (proto)
+                            add_interface = proto_interface;
+                    }
                     BoundingBox overhang_bounds = get_extents(overhang);
                     double      radius          = std::clamp(unscale_(overhang_bounds.radius()), MIN_BRANCH_RADIUS, base_radius);
                     // add supports at corners for both auto and manual overhangs, github #2008
