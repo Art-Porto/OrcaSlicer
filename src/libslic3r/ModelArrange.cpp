@@ -541,6 +541,7 @@ static SupportFootprint instance_support(ModelObject &object, const ModelInstanc
             if (!run_has_lower[run_of(i)] && on_face_looking_down[i] && pts[i].z() > above_bed)
                 holds_up(pts[i]);
     }
+    // A small piece standing on the bed only gets support where it widens past the threshold angle, as any overhang.
     if (is_tree(support_type)) {
         if (const ConfigOptionBool *remove = object.get_config_value<ConfigOptionBool>(config, "support_remove_small_overhang");
             remove != nullptr && remove->value) {
@@ -549,20 +550,6 @@ static SupportFootprint instance_support(ModelObject &object, const ModelInstanc
             const auto *width  = object.get_config_value<ConfigOptionFloatOrPercent>(config, "line_width");
             if (nozzle != nullptr && !nozzle->values.empty() && width != nullptr)
                 drop_small_overhangs(overhangs, parts, width->get_abs_value(nozzle->get_at(0)));
-        }
-        // Slim, strong and hybrid tree support hold up an island of the first layer no wider than 6 mm along X or Y as
-        // a sharp tail, whatever stands on it (TreeSupport::detect_overhangs()). Its size is taken as the instance is
-        // turned now.
-        if (!organic_tree_support(object, config)) {
-            const std::vector<ExPolygons> first_layer_islands = slice_mesh_ex(parts, { float(above_bed / 2.) });
-            for (const ExPolygon &island : first_layer_islands.front()) {
-                Polygon turned = island.contour;
-                turned.rotate(instance.get_rotation().z());
-                const Point size = turned.bounding_box().size();
-                if (size.x() <= scaled(6.) || size.y() <= scaled(6.))
-                    for (const Point &pt : island.contour.points)
-                        holds_up(Vec3d(unscaled(pt.x()), unscaled(pt.y()), above_bed));
-            }
         }
     }
     for (const std::vector<Vec3d> &face : overhangs)

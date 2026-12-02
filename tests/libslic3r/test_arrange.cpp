@@ -1445,19 +1445,17 @@ TEST_CASE("Arrange leaves room for organic trunks too far apart to merge on both
     check_extent(ap, 0., 200., -room, 40. + room);
 }
 
-TEST_CASE("Arrange leaves room for hybrid tree support around a narrow first layer", "[Arrange][Support]")
+TEST_CASE("Arrange gives no room to a narrow piece standing on the bed", "[Arrange][Support]")
 {
-    // Slim, strong and hybrid tree support hold up an island of the first layer no wider than 6 mm along X or Y, with
-    // nothing over the threshold angle: the first layer of its trunk reaches 12 mm with the automatic brim. Organic tree
-    // support doesn't, nor does either around a wider island.
+    // Tree support holds up a piece standing on the bed no wider than 6 mm only where it widens past the threshold angle:
+    // with straight walls, no style needs room around it.
     const double width = GENERATE(4., 20.);
     const double depth = GENERATE(4., 20.);
     const std::string support_style = GENERATE("tree_hybrid", "default");
     INFO("width = " << width << ", depth = " << depth << ", support_style = " << support_style);
     const ArrangePolygon ap = support_arrange_poly({ make_cube(width, depth, 4.) }, "tree(auto)", { { "support_style", support_style } });
-    const double room = support_style == "tree_hybrid" && std::min(width, depth) <= 6. ? 12. - 1. : 0.;
     check_support_margin(ap, 1., false);
-    check_extent(ap, -room, width + room, -room, depth + room);
+    check_extent(ap, 0., width, 0., depth);
 }
 
 // One mesh: a profile on the XZ plane, which every point of is seen from its center, drawn depth mm along Y.
