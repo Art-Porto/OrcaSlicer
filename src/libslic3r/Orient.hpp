@@ -107,6 +107,9 @@ struct OrientParams {
 
 using OrientMeshs = std::vector<OrientMesh>;
 
+/// Sets the parameters that minimize the support area (the plater's default).
+void set_minimal_support_area_params(OrientParams &out);
+
 /**
  * \brief Orients the input polygons.
 
