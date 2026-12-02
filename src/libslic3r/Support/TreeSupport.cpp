@@ -3867,8 +3867,7 @@ void TreeSupport::generate_contact_points()
                         const double used_area = (proto & 1) ? cluster_area : own_area;
                         const bool proto_interface = used_area > min_area && (!is_sharp_tail || (proto & 4));
                         if (log_roof && layer_nr < 90)
-                            std::fprintf(stderr, "ROOF layer=%zu z=%.3f type=%d sharp=%d own_mm2=%.3f cluster_mm2=%.3f base_if=%d proto_if=%d
-", layer_nr, bottom_z, int(overhang_type), int(is_sharp_tail), own_area * SCALING_FACTOR * SCALING_FACTOR, cluster_area * SCALING_FACTOR * SCALING_FACTOR, int(add_interface), int(proto_interface));
+                            std::fprintf(stderr, "ROOF layer=%zu z=%.3f type=%d sharp=%d own_mm2=%.3f cluster_mm2=%.3f base_if=%d proto_if=%d\n", layer_nr, bottom_z, int(overhang_type), int(is_sharp_tail), own_area * SCALING_FACTOR * SCALING_FACTOR, cluster_area * SCALING_FACTOR * SCALING_FACTOR, int(add_interface), int(proto_interface));
                         if (proto)
                             add_interface = proto_interface;
                     }
