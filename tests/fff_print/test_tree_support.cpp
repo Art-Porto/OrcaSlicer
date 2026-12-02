@@ -68,6 +68,18 @@ TriangleMesh slab_with_two_wings_mesh()
     return mesh;
 }
 
+// A round post standing on the bed whose radius goes from r_bottom to r_top over its height.
+TriangleMesh flared_post(float r_bottom, float r_top, float height)
+{
+    indexed_triangle_set its = its_make_cylinder(1., height);
+    for (Vec3f &v : its.vertices) {
+        const float r = r_bottom + (r_top - r_bottom) * v.z() / height;
+        v.x() *= r;
+        v.y() *= r;
+    }
+    return TriangleMesh(std::move(its));
+}
+
 TriangleMesh scaled(TestMesh id, float scale)
 {
     TriangleMesh mesh = Slic3r::Test::mesh(id);
@@ -407,6 +419,54 @@ TEST_CASE("Tree support reaches every overhang that joins a cluster on the same 
     REQUIRE(under_back > 0);
     REQUIRE(2 * under_front > under_back);
     REQUIRE(2 * under_back > under_front);
+}
+
+// A first layer island narrower than 6 mm starts a sharp tail, which gets support every 0.5 mm where it grows past the
+// layer below. Growth within the overhang threshold prints like any other wall, so it needs none.
+TEST_CASE("Tree support leaves a small piece on the bed that flares within the threshold unsupported", "[TreeSupport][Regression]")
+{
+    const char *style = GENERATE("tree_slim", "tree_strong", "tree_hybrid");
+    CAPTURE(style);
+    // 3 mm wide at the bed and 5 mm at the top of 3 mm: 0.05 mm per 0.16 mm layer, far less than the 0.27 mm a
+    // 30 degree threshold allows. The sharp tail is 0.52 mm high on the third layer, where it is checked.
+    Slic3r::Print print;
+    slice_with_tree_support(flared_post(1.5f, 2.5f, 3.f), print, style, 30, 0, 0, {
+        { "printable_area",             "-100x-100,100x-100,100x100,-100x100" },
+        { "layer_height",               0.16 },
+        { "initial_layer_print_height", 0.2 },
+        // The sharp tail check measures growth in line widths, and the default of 0 never finds one.
+        { "line_width",                 0.42 },
+    });
+    CHECK(support_points(print).empty());
+}
+
+// The narrow first layer seeds the sharp tail above it, so a piece that rests on a point and opens wider than the
+// threshold keeps its support even where its overhang alone would be removed as small.
+TEST_CASE("Tree support still holds up a cone resting on its tip", "[TreeSupport][Regression]")
+{
+    const char *style = GENERATE("tree_slim", "tree_strong", "tree_hybrid");
+    CAPTURE(style);
+    // 2 mm wide at the bed and 16 mm at the top of 2.4 mm: 0.47 mm per 0.16 mm layer, more than the 0.27 mm a
+    // 30 degree threshold allows.
+    Slic3r::Print print;
+    slice_with_tree_support(flared_post(1.f, 8.f, 2.4f), print, style, 30, 0, 0, {
+        { "printable_area",             "-100x-100,100x-100,100x100,-100x100" },
+        { "layer_height",               0.16 },
+        { "initial_layer_print_height", 0.2 },
+        // The sharp tail check measures growth in line widths, and the default of 0 never finds one.
+        { "line_width",                 0.42 },
+    });
+    const PrintObject *object = print.objects().front();
+    size_t below_one_mm = 0;
+    for (const SupportLayer *layer : object->support_layers()) {
+        if (layer->print_z > 1. + EPSILON)
+            continue;
+        Points points;
+        layer->support_fills.collect_points(points);
+        below_one_mm += points.size();
+    }
+    // The cone's lowest millimetre is where it is narrowest and most likely to tip over.
+    CHECK(below_one_mm > 0);
 }
 
 // Hybrid tree support grows its first layer by raft_first_layer_expansion after the support was clipped to
