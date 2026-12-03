@@ -3863,12 +3863,13 @@ void TreeSupport::generate_contact_points()
                                 if (!intersection_ex(grown, ExPolygons{q}).empty())
                                     cluster_area += area(q);
                         }
-                        const double min_area = (proto & 2) ? SQ(scaled<double>(0.45)) : minimum_roof_area;
+                        static const double env_min_mm2 = [] { const char* e = std::getenv("ORCA_ROOF_MIN_MM2"); return e ? std::atof(e) : -1.; }();
+                        const double min_area = env_min_mm2 >= 0 ? env_min_mm2 / (SCALING_FACTOR * SCALING_FACTOR) : (proto & 2) ? SQ(scaled<double>(0.45)) : minimum_roof_area;
                         const double used_area = (proto & 1) ? cluster_area : own_area;
                         const bool proto_interface = used_area > min_area && (!is_sharp_tail || (proto & 4));
                         if (log_roof && layer_nr < 90)
                             std::fprintf(stderr, "ROOF layer=%zu z=%.3f type=%d sharp=%d own_mm2=%.3f cluster_mm2=%.3f base_if=%d proto_if=%d\n", layer_nr, bottom_z, int(overhang_type), int(is_sharp_tail), own_area * SCALING_FACTOR * SCALING_FACTOR, cluster_area * SCALING_FACTOR * SCALING_FACTOR, int(add_interface), int(proto_interface));
-                        if (proto)
+                        if (proto || env_min_mm2 >= 0)
                             add_interface = proto_interface;
                     }
                     BoundingBox overhang_bounds = get_extents(overhang);
