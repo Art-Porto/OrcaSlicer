@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <catch2/catch_message.hpp>
 #include <catch2/catch_all.hpp>
 
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
@@ -134,6 +135,41 @@ TEST_CASE("Type1 sizes the tower from each filament's own prime volume", "[WipeT
     CHECK_THAT(rib.depth, WithinAbs(WipeTower::estimate_rib_tower_bbox_side({{30.f, 0}, {45.f, 0}}, 35.f, 0.21f, 0.4f, 1.5f, 8.f, 0.f, 5.f), 1e-4));
 }
 
+TEST_CASE("Type1 sizes the tower from the configured tower line width", "[WipeTowerEstimate]") {
+    // The shared-category stack above at a 0.8 mm prime_tower_line_width (the H3C process presets
+    // set 0.6 or 0.8) instead of 0 for the nozzle-based 0.5 mm. Each purge is whole 0.8 mm lines
+    // over the 33.4 mm between the perimeters at a 1.2 mm gap: 6 lines for 30 mm3 and 9 for
+    // 45 mm3, of which the worst layer purges the 45, behind one 0.8 mm perimeter.
+    DynamicPrintConfig config = make_config();
+    config.set_key_value("prime_tower_width", new ConfigOptionFloat(35.));
+    config.set_key_value("prime_tower_infill_gap", new ConfigOptionPercent(150.));
+    config.set_key_value("initial_layer_print_height", new ConfigOptionFloat(0.21));
+    config.set_key_value("filament_prime_volume", new ConfigOptionFloats({30., 45.}));
+    config.set_key_value("filament_adhesiveness_category", new ConfigOptionInts({0, 0}));
+    REQUIRE(WipeTower::perimeter_width(0.4f, 0.f) == 0.5f);
+    REQUIRE(WipeTower::perimeter_width(0.4f, 0.8f) == 0.8f);
+    const WipeTowerFootprint nozzle_based = estimate(config, 2, 0.21, 5., WipeTowerType::Type1);
+    CHECK_THAT(nozzle_based.depth, WithinAbs(11., 0.01));
+    const double type2_depth = estimate(config, 2, 0.21, 5.).depth;
+
+    config.set_key_value("prime_tower_line_width", new ConfigOptionFloat(0.8));
+    const WipeTowerFootprint fp = estimate(config, 2, 0.21, 5., WipeTowerType::Type1);
+    CHECK_THAT(fp.width, WithinAbs(35., 1e-9));
+    CHECK_THAT(fp.depth, WithinAbs(0.8 + 9 * 1.2, 0.01));
+    // Four 0.755 mm brim loops plus half a loop, where the 0.455 mm default lays seven.
+    CHECK_THAT(fp.brim_width, WithinAbs(WipeTower::estimate_brim_real_width(3.f, 0.4f, 0.21f, false, 0.8f), 1e-6));
+    CHECK_THAT(fp.brim_width, WithinAbs(3.397, 0.001));
+    CHECK_THAT(nozzle_based.brim_width, WithinAbs(3.412, 0.001));
+    // A rib wall squares the stack at the same line width.
+    config.set_deserialize_strict("wipe_tower_wall_type", "rib");
+    const WipeTowerFootprint rib = estimate(config, 2, 0.21, 5., WipeTowerType::Type1);
+    CHECK_THAT(rib.depth, WithinAbs(WipeTower::estimate_rib_tower_bbox_side({{30.f, 0}, {45.f, 0}}, 35.f, 0.21f, 0.4f, 1.5f, 8.f, 0.f, 5.f, 0.8f), 1e-4));
+    CHECK(rib.depth > WipeTower::estimate_rib_tower_bbox_side({{30.f, 0}, {45.f, 0}}, 35.f, 0.21f, 0.4f, 1.5f, 8.f, 0.f, 5.f) + 0.1);
+    // Type2 sizes from its purge volume and does not read the setting.
+    config.set_deserialize_strict("wipe_tower_wall_type", "rectangle");
+    CHECK_THAT(estimate(config, 2, 0.21, 5.).depth, WithinAbs(type2_depth, 1e-9));
+}
+
 TEST_CASE("A mixed slot is purged as its physical components", "[WipeTowerEstimate]") {
     // Slots 4 and 5 blend 1+2 and 1+3: every layer prints one component per mixed slot, so a
     // plate using all five slots purges the three physical filaments and nothing more.
@@ -167,6 +203,21 @@ TEST_CASE("A second nozzle adds the ramming of one nozzle change per layer", "[W
     const double same_nozzle = estimate(config, 2, 0.2, 5., WipeTowerType::Type1).depth;
     config.set_key_value("filament_map", new ConfigOptionInts({1, 2}));
     CHECK_THAT(estimate(config, 2, 0.2, 5., WipeTowerType::Type1).depth - same_nozzle, WithinAbs(3., 1e-4));
+}
+
+TEST_CASE("A hotend rack adds the ramming of a hotend change for each filament after the first", "[WipeTowerEstimate]") {
+    // One toolhead carries the rack, so nozzle_diameter has one entry. The hotends are chosen while slicing, so
+    // the estimate counts every filament as its own hotend, as the two-nozzle case above does for two nozzles.
+    DynamicPrintConfig config = make_config();
+    config.set_key_value("filament_prime_volume", new ConfigOptionFloats({100., 100., 100.}));
+    config.set_key_value("filament_adhesiveness_category", new ConfigOptionInts({0, 0, 0}));
+    config.set_key_value("filament_change_length", new ConfigOptionFloats({10., 10., 10.}));
+    config.set_key_value("filament_diameter", new ConfigOptionFloats({1.75, 1.75, 1.75}));
+    const double two_on_one_hotend   = estimate(config, 2, 0.2, 5., WipeTowerType::Type1).depth;
+    const double three_on_one_hotend = estimate(config, 3, 0.2, 5., WipeTowerType::Type1).depth;
+    config.set_key_value("handle_hotend_as_extruder", new ConfigOptionBool(true));
+    CHECK_THAT(estimate(config, 2, 0.2, 5., WipeTowerType::Type1).depth - two_on_one_hotend, WithinAbs(3., 1e-4));
+    CHECK_THAT(estimate(config, 3, 0.2, 5., WipeTowerType::Type1).depth - three_on_one_hotend, WithinAbs(6., 1e-4));
 }
 
 TEST_CASE("The tower is sized for the first layer when it is the thinnest", "[WipeTowerEstimate]") {
@@ -265,9 +316,11 @@ TEST_CASE("A rib wall squares the tower and caps the rib width", "[WipeTowerEsti
     // The extra rib length runs along the diagonal and grows the footprint by its projection.
     config.set_key_value("wipe_tower_extra_rib_length", new ConfigOptionFloat(4.));
     CHECK_THAT(estimate(config, 3, 0.2, 5.).depth, WithinAbs((8. + 4.) / std::sqrt(2.) + body, 1e-5));
-    // A tiny tower caps the rib width at half its depth: 5 mm body, 2.5 mm rib.
+    // A tiny tower caps the rib width at half its depth: 5 mm body, 2.5 mm rib. The planner purges
+    // at least the minimal purge, so that goes too.
     config.set_key_value("wipe_tower_extra_rib_length", new ConfigOptionFloat(0.));
     config.set_key_value("prime_volume", new ConfigOptionFloat(5.));
+    config.set_key_value("filament_minimal_purge_on_wipe_tower", new ConfigOptionFloats({0.}));
     CHECK_THAT(estimate(config, 2, 0.2, 5.).depth, WithinAbs(2.5 / std::sqrt(2.) + 5., 1e-5));
 }
 
@@ -386,14 +439,18 @@ TEST_CASE("A new plate puts the tower where its structure does on each axis the 
     }
 }
 
-TEST_CASE("A dual nozzle purges every filament plus the filament change", "[WipeTowerEstimate]") {
+TEST_CASE("A Type2 tower on two nozzles purges every filament and nothing for the filament change", "[WipeTowerEstimate]") {
+    // The Type2 planner purges the prime volume at each change; only Type1 rams the filament
+    // change length, and it plans that per filament.
     DynamicPrintConfig config = make_config();
     config.set_key_value("nozzle_diameter", new ConfigOptionFloats({0.4, 0.4}));
-    config.set_key_value("filament_change_length", new ConfigOptionFloats({10., 10.}));
-    config.set_key_value("filament_diameter", new ConfigOptionFloats({1.75, 1.75}));
-    // Two purges of 100 mm3 plus one 10 mm filament change: (200 + 10 * pi * 1.75^2 / 4) / (0.2 * 50).
-    const double change_volume = 10. * PI * 1.75 * 1.75 / 4.;
-    CHECK_THAT(estimate(config, 2, 0.2, 5.).depth, WithinAbs((200. + change_volume) / 10., 1e-9));
+    config.set_key_value("filament_diameter", new ConfigOptionFloats({31.22, 31.22}));
+    // Two purges of 100 mm3: 200 / (0.2 * 50).
+    for (const double change_length : {0., 10.}) {
+        CAPTURE(change_length);
+        config.set_key_value("filament_change_length", new ConfigOptionFloats({change_length, change_length}));
+        CHECK_THAT(estimate(config, 2, 0.2, 5.).depth, WithinAbs(200. / 10., 1e-9));
+    }
 }
 
 TEST_CASE("The shipped defaults size the tower from the flush matrix", "[WipeTowerEstimate]") {
