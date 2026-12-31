@@ -875,7 +875,7 @@ bool SendMultiMachinePage::Show(bool show)
            dev->subscribe_device_list(std::vector<std::string>());
         }
     }
-    return wxDialog::Show(show);
+    return DPIDialog::Show(show);
 }
 
 wxBoxSizer* SendMultiMachinePage::create_item_title(wxString title, wxWindow* parent, wxString tooltip)
@@ -1627,10 +1627,10 @@ void SendMultiMachinePage::set_default_normal(const ThumbnailData& data)
 
     char weight[64];
     if (wxGetApp().app_config->get("use_inches") == "1") {
-        ::sprintf(weight, "  %.2f oz", aprint_stats.total_weight * 0.035274);
+        ::sprintf(weight, "  %.2f%s", aprint_stats.total_weight * 0.035274, L_CONTEXT("oz", "ounce"));
     }
     else {
-        ::sprintf(weight, "  %.2f g", aprint_stats.total_weight);
+        ::sprintf(weight, "  %.2f%s", aprint_stats.total_weight, L_CONTEXT("g", "gram"));
     }
 
     m_stext_time->SetLabel(time);
