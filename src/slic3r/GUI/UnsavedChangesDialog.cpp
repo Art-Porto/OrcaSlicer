@@ -51,6 +51,7 @@
 #include <wx/statline.h>
 #include <wx/tglbtn.h>
 #include <wx/types.h>
+#include <wx/wupdlock.h>
 
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/PresetBundle.hpp"
@@ -68,7 +69,6 @@
 #include "MsgDialog.hpp"
 
 #include "PresetComboBoxes.hpp"
-#include "Widgets/CheckBox.hpp"
 #include "Widgets/DialogButtons.hpp"
 
 #ifdef __linux__
@@ -930,7 +930,7 @@ inline int UnsavedChangesDialog::ShowModal()
         }
     }
     int r = DPIDialog::ShowModal();
-    if (r != wxID_CANCEL && dynamic_cast<::CheckBox*>(FindWindowById(wxID_APPLY))->GetValue()) {
+    if (r != wxID_CANCEL && dynamic_cast<::LabeledCheckBox*>(FindWindowById(wxID_APPLY))->GetValue()) {
         wxGetApp().app_config->set(choise_key, std::to_string(int(m_exit_action)));
     }
     return r;
@@ -1117,16 +1117,19 @@ void UnsavedChangesDialog::build(Preset::Type type, PresetCollection *dependent_
 
     wxBoxSizer *m_sizer_button = new wxBoxSizer(wxHORIZONTAL);
 
-    auto checkbox_sizer = new wxBoxSizer(wxHORIZONTAL);
-    auto checkbox       = new ::CheckBox(this, wxID_APPLY);
-    checkbox_sizer->Add(checkbox, 0, wxALL | wxALIGN_CENTER, FromDIP(2));
+    auto checkbox       = new LabeledCheckBox(this, _L("Remember my choice."));
+    checkbox->SetId(wxID_APPLY);
 
-    auto checkbox_text = new wxStaticText(this, wxID_ANY, _L("Remember my choice."), wxDefaultPosition, wxDefaultSize, 0);
-    checkbox_sizer->Add(checkbox_text, 0, wxALL | wxALIGN_CENTER, FromDIP(2));
-    checkbox_text->SetFont(::Label::Body_13);
-    checkbox_text->SetForegroundColour(StateColor::darkModeColorFor(wxColour("#323A3D")));
-    m_sizer_button->Add(checkbox_sizer, 0, wxLEFT, FromDIP(22));
-    checkbox_sizer->Show(bool(m_buttons & REMEMBER_CHOISE));
+    m_sizer_button->Add(checkbox, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(22));
+    checkbox->Show(bool(m_buttons & REMEMBER_CHOISE));
+
+    // The sync dialog can narrow its list to the options the source has modified.
+    LabeledCheckBox *modified_only_check = nullptr;
+    if (params) {
+        modified_only_check = new LabeledCheckBox(this, _L("Only show modified values"));
+        modified_only_check->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent &e) { show_differing_rows(!e.IsChecked()); });
+        m_sizer_button->Add(modified_only_check, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, FromDIP(22));
+    }
 
     if (dependent_presets != nullptr) {
         auto wiki_btn = new Button(this, "", "toolbar_wiki", 0, 15);
@@ -1254,6 +1257,8 @@ void UnsavedChangesDialog::build(Preset::Type type, PresetCollection *dependent_
         m_scrolledWindow->SetMinSize(wxSize(fitted_width + scrollbar_w, UNSAVE_CHANGE_DIALOG_SCROLL_WINDOW_SIZE.y));
         m_action_line->SetMinSize(wxSize(fitted_width, -1));
         m_action_line->Wrap(fitted_width);
+        // The box has nothing to narrow unless the list holds both kinds of options.
+        modified_only_check->Show(!m_differing_rows.empty() && !params->modified.empty());
     } else {
         update(type, dependent_presets, new_selected_preset, header);
     }
@@ -1265,10 +1270,10 @@ void UnsavedChangesDialog::build(Preset::Type type, PresetCollection *dependent_
             for (const auto &option : m_option_checks)
                 m_all_checks[k].second.push_back(std::get<0>(option));
     }
-    // A box over a single one would only repeat it.
-    for (const auto &[all, cells] : m_all_checks)
-        all->Show(cells.size() > 1);
-    update_all_checks();
+    if (params)
+        show_differing_rows(true);
+    else
+        update_all_checks();
     //SetSizer(topSizer);
     //topSizer->SetSizeHints(this);
 
@@ -1621,11 +1626,16 @@ void UnsavedChangesDialog::update_list(SyncExtruderParams *params)
 
     auto m_listsizer = new wxBoxSizer(wxVERTICAL);
 
-    auto finish_row = [&](wxWindow *panel, wxSizer *sizer) {
+    auto finish_row = [&](wxWindow *panel, wxSizer *sizer, bool differing) {
         panel->SetSizer(sizer);
         panel->Layout();
         m_listsizer->Add(panel, 0, wxEXPAND, 0);
+        if (differing)
+            m_differing_rows.push_back(panel);
     };
+    // In the sync dialog an option the source has not modified only differs, and so do a group of only such options
+    // and a category of only such groups.
+    auto only_differs = [params](const PresetItem &pi) { return params && params->modified.count(pi.opt_key) == 0; };
 
     // Other preset types get no header, and so no box.
     static constexpr size_t no_box = size_t(-1);
@@ -1643,22 +1653,22 @@ void UnsavedChangesDialog::update_list(SyncExtruderParams *params)
         const size_t all = add_label(panel, sizer, make_label(panel, label, ::Label::Head_16,
                                      m_content_width - UNSAVE_CHANGE_DIALOG_TYPE_INDENT - FromDIP(8) - UNSAVE_CHANGE_DIALOG_CHECK_WIDTH, GREY900),
                                      UNSAVE_CHANGE_DIALOG_TYPE_INDENT);
-        finish_row(panel, sizer);
+        finish_row(panel, sizer, false);
         return all;
     };
 
-    auto emit_category = [&](const wxString &category_name) {
+    auto emit_category = [&](const wxString &category_name, bool differing) {
         auto panel = new wxPanel(m_scrolledWindow, wxID_ANY, wxDefaultPosition, wxSize(-1, UNSAVE_CHANGE_DIALOG_ITEM_HEIGHT), wxTAB_TRAVERSAL);
         panel->SetBackgroundColour(GREY300);
         auto sizer = new wxBoxSizer(wxHORIZONTAL);
         const size_t all = add_label(panel, sizer, make_label(panel, category_name, ::Label::Head_13,
                                      label_width(m_content_width - UNSAVE_CHANGE_DIALOG_CATEGORY_INDENT - FromDIP(8) - UNSAVE_CHANGE_DIALOG_CHECK_WIDTH), GREY900),
                                      UNSAVE_CHANGE_DIALOG_CATEGORY_INDENT);
-        finish_row(panel, sizer);
+        finish_row(panel, sizer, differing);
         return all;
     };
 
-    auto emit_group = [&](const wxString &group_name) {
+    auto emit_group = [&](const wxString &group_name, bool differing) {
         auto panel = new wxWindow(m_scrolledWindow, -1, wxDefaultPosition, wxSize(-1, UNSAVE_CHANGE_DIALOG_ITEM_HEIGHT));
         panel->SetBackgroundColour(GREY200);
         auto sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -1673,11 +1683,12 @@ void UnsavedChangesDialog::update_list(SyncExtruderParams *params)
         sizer->Add(panel_left, 0, wxALIGN_CENTER, 0);
         if (params)
             m_sync_columns[0].push_back(panel_left);
-        finish_row(panel, sizer);
+        finish_row(panel, sizer, differing);
         return all;
     };
 
     auto emit_option = [&](const PresetItem &data, size_t type_all, size_t category_all, size_t group_all) {
+        const bool differing = only_differs(data);
         auto panel = new wxWindow(m_scrolledWindow, -1, wxDefaultPosition, wxSize(-1, UNSAVE_CHANGE_DIALOG_ITEM_HEIGHT));
         panel->SetBackgroundColour(GREY200);
         auto sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -1749,11 +1760,13 @@ void UnsavedChangesDialog::update_list(SyncExtruderParams *params)
                     auto check = new ::CheckBox(cell);
                     cell_sizer->Add(check, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT | wxRESERVE_SPACE_EVEN_IF_HIDDEN, FromDIP(4));
                     if (differs) {
-                        check->SetValue(true);
+                        check->SetValue(params->ticked.count(data.opt_key) > 0);
                         check->Bind(wxEVT_TOGGLEBUTTON, [this](wxCommandEvent &e) { update_all_checks(); e.Skip(); });
                         m_sync_checks.emplace_back(check, data.opt_key, index, i);
                         for (size_t k : {category_all, group_all, row_all})
                             m_all_checks[k].second.push_back(check);
+                        if (differing)
+                            m_differing_checks.push_back(check);
                     } else
                         check->Hide();
                 }
@@ -1770,7 +1783,7 @@ void UnsavedChangesDialog::update_list(SyncExtruderParams *params)
             sizer->Add(make_value_col(panel, data.new_value, false, data.has_icon), 0, wxALIGN_CENTER, 0);
         }
 
-        finish_row(panel, sizer);
+        finish_row(panel, sizer, differing);
     };
 
     // Group by key, not adjacency: per-variant tags make one category recur at non-adjacent tab slots, so a walk that
@@ -1802,10 +1815,14 @@ void UnsavedChangesDialog::update_list(SyncExtruderParams *params)
             shown_type = section.type;
             type_all   = emit_type_header(section.type);
         }
-        const size_t category_all = emit_category(section.name);
+        auto group_only_differs = [&](const wxString &gkey) {
+            const std::vector<PresetItem> &rows = rows_by_group.at(gkey);
+            return std::all_of(rows.begin(), rows.end(), only_differs);
+        };
+        const size_t category_all = emit_category(section.name, std::all_of(section.group_keys.begin(), section.group_keys.end(), group_only_differs));
         for (const wxString &gkey : section.group_keys) {
             const std::vector<PresetItem> &rows = rows_by_group.at(gkey);
-            const size_t group_all = emit_group(rows.front().group_name);
+            const size_t group_all = emit_group(rows.front().group_name, group_only_differs(gkey));
             for (const PresetItem &pi : rows)
                 emit_option(pi, type_all, category_all, group_all);
         }
@@ -1855,7 +1872,8 @@ size_t UnsavedChangesDialog::add_all_check(wxWindow *parent)
     m_all_checks.push_back({new ::CheckBox(parent), {}});
     m_all_checks[k].first->Bind(wxEVT_TOGGLEBUTTON, [this, k](wxCommandEvent &e) {
         for (::CheckBox *cell : m_all_checks[k].second)
-            cell->SetValue(m_all_checks[k].first->GetValue());
+            if (cell->IsThisEnabled())
+                cell->SetValue(m_all_checks[k].first->GetValue());
         update_all_checks();
         e.Skip();
     });
@@ -1880,11 +1898,35 @@ std::vector<std::string> UnsavedChangesDialog::options_by_selection(const Preset
 void UnsavedChangesDialog::update_all_checks()
 {
     for (const auto &[all, cells] : m_all_checks) {
-        const auto checked = size_t(std::count_if(cells.begin(), cells.end(), [](const ::CheckBox *cell) { return cell->GetValue(); }));
+        // Only enabled boxes count: the sync dialog disables the copies it hides.
+        size_t offered = 0, checked = 0;
+        for (const ::CheckBox *cell : cells)
+            if (cell->IsThisEnabled()) {
+                ++offered;
+                checked += cell->GetValue();
+            }
+        // A box over a single one would only repeat it.
+        all->Show(offered > 1);
         // A partly ticked box holds false, so clicking it ticks everything under it.
-        all->SetValue(!cells.empty() && checked == cells.size());
-        all->SetHalfChecked(checked > 0 && checked < cells.size());
+        all->SetValue(offered > 0 && checked == offered);
+        all->SetHalfChecked(checked > 0 && checked < offered);
     }
+}
+
+void UnsavedChangesDialog::show_differing_rows(bool show)
+{
+    wxWindowUpdateLocker freeze(m_scrolledWindow);
+    for (wxWindow *row : m_differing_rows)
+        row->Show(show);
+    // Shown copies start unticked, for the user to tick the ones to take.
+    for (::CheckBox *check : m_differing_checks) {
+        check->SetValue(false);
+        check->Enable(show);
+    }
+    update_all_checks();
+    // The columns are fitted over every row and the list keeps its height, so only the list's content changes.
+    m_scrolledWindow->FitInside();
+    m_scrolledWindow->Layout();
 }
 
 void UnsavedChangesDialog::update_tree(Preset::Type type, PresetCollection* presets_)
@@ -2200,7 +2242,7 @@ void DiffPresetDialog::create_presets_sizer()
 
 void DiffPresetDialog::create_show_all_presets_chb()
 {
-    m_show_all_presets = new wxCheckBox(this, wxID_ANY, _L("Show all presets (including incompatible)"));
+    m_show_all_presets = new LabeledCheckBox(this, _L("Show all presets (including incompatible)"));
     m_show_all_presets->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
         bool show_all = m_show_all_presets->GetValue();
         for (auto preset_combos : m_preset_combos) {
@@ -2305,7 +2347,7 @@ void DiffPresetDialog::create_buttons()
 void DiffPresetDialog::create_edit_sizer()
 {
     // Add check box for the edit mode
-    m_use_for_transfer = new wxCheckBox(this, wxID_ANY, _L("Transfer values from left to right"));
+    m_use_for_transfer = new LabeledCheckBox(this, _L("Transfer values from left to right"));
     m_use_for_transfer->SetToolTip(_L("If enabled, this dialog can be used for transfer selected values from left to right preset."));
     m_use_for_transfer->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
         bool use = m_use_for_transfer->GetValue();

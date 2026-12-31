@@ -22,6 +22,7 @@
 #include <cstddef>
 #include "libslic3r/Point.hpp"
 #include <vector>
+#include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/Polyline.hpp"
 #include "libslic3r/libslic3r.h"
@@ -157,12 +158,13 @@ template<typename Outline> void set_loop_on_every_layer(PrintObject &object, Out
 std::vector<Vec2d> placed_seams(const SeamPlacer &placer, const PrintObject &object)
 {
     std::vector<Vec2d> starts;
+    SeamPlacer::PlacedOuterWalls placed_outer_walls;
     for (const Layer *layer : object.layers()) {
         const auto *loop = dynamic_cast<const ExtrusionLoop *>(layer->get_region(0)->perimeters.entities.front());
         REQUIRE(loop != nullptr);
         ExtrusionLoop copy = *loop;
         float overhang = 0.0f;
-        placer.place_seam(layer, copy, Point(0, 0), overhang);
+        placer.place_seam(layer, copy, Point(0, 0), overhang, placed_outer_walls);
         starts.push_back(unscale(copy.first_point()));
     }
     return starts;
@@ -1537,4 +1539,148 @@ TEST_CASE("Seam extraction preserves unknown boundary roles for open extrusion p
     const auto &perimeters = placer.m_seam_per_object.at(&object).layers.front().perimeters;
     REQUIRE(perimeters.size() == 1);
     CHECK(perimeters.front().contour_reliable == !open);
+}
+
+TEST_CASE("Staggered inner seam stays next to a seam on a hairpin corner", "[SeamPlacer][Regression]")
+{
+    PipelineFixture fixture(false, 0.2f); // One layer.
+    fixture.config.set_deserialize_strict("staggered_inner_seams", "1");
+    fixture.print.apply(fixture.model, fixture.config);
+    PrintObject &object = fixture.prepare();
+    auto &region = clear_first_layer(object);
+
+    // A hole with an 8 mm slit into the material, 1 nm wide at its opening: the slit tip is the hole's rearmost point
+    // and turns the wall back by a hair less than 180 degrees.
+    const Point tip = fixture.points_in_layer(object, {{10, 14}}).front();
+    Points hole = fixture.points_in_layer(object, {{10, 6}, {6, 6}, {6, 4}, {14, 4}, {14, 6}});
+    hole.push_back(hole.front() + Point(1, 0));
+    hole.push_back(tip);
+    std::reverse(hole.begin(), hole.end()); // Holes run clockwise.
+    ExtrusionLoop hole_loop = make_loop(hole, erExternalPerimeter, 0);
+    hole_loop.set_loop_role(elrHole);
+    // The inner wall sits 0.4 mm into the material and runs around the slit.
+    ExtrusionLoop inner = make_loop(fixture.points_in_layer(object, {{9.6, 6.4}, {5.6, 6.4}, {5.6, 3.6}, {14.4, 3.6},
+                                                                     {14.4, 6.4}, {10.4, 6.4}, {10.4, 14.4}, {9.6, 14.4}}),
+                                    erPerimeter, 1);
+    std::reverse(inner.paths.front().polyline.points.begin(), inner.paths.front().polyline.points.end());
+    ExtrusionEntityCollection island;
+    island.append(make_loop(fixture.points_in_layer(object, {{2, 2}, {18, 2}, {18, 18}, {2, 18}}), erExternalPerimeter, 0));
+    island.append(std::move(hole_loop));
+    island.append(inner);
+    region.perimeters.append(std::move(island));
+
+    SeamPlacer placer;
+    placer.init(fixture.print, [] {});
+
+    // The planned seam of the hole is the slit tip, a concave corner within a float step of a full reversal.
+    const auto &layer_seams = placer.m_seam_per_object.at(&object).layers.front();
+    const auto hole_seam = std::find_if(layer_seams.points.begin(), layer_seams.points.end(), [&](const auto &candidate) {
+        return candidate.perimeter.seam_index < layer_seams.points.size() &&
+               &layer_seams.points[candidate.perimeter.seam_index] == &candidate &&
+               (unscale(tip).cast<float>() - candidate.position.template head<2>()).norm() < 0.01f;
+    });
+    REQUIRE(hole_seam != layer_seams.points.end());
+    REQUIRE(hole_seam->local_ccw_angle < -3.14159f);
+    REQUIRE(hole_seam->local_ccw_angle > -static_cast<float>(PI)); // Short of a full reversal: cos(angle / 2) is positive.
+
+    ExtrusionLoop placed = inner;
+    float overhang = 0.0f;
+    SeamPlacer::PlacedOuterWalls placed_outer_walls;
+    placer.place_seam(object.layers().front(), placed, Point(0, 0), overhang, placed_outer_walls);
+    // Staggering moves the inner seam about a line width along the wall, never around the loop at random.
+    CHECK_THAT((unscale(placed.first_point()) - unscale(tip)).norm(), Catch::Matchers::WithinAbs(0.0, 1.0));
+}
+
+TEST_CASE("Staggered inner seams advance in the print direction for every wall order", "[SeamPlacer][Regression]")
+{
+    const std::string wall_generator = GENERATE("classic", "arachne");
+    const std::string wall_sequence = GENERATE("inner wall/outer wall", "outer wall/inner wall", "inner-outer-inner wall");
+    const std::string wall_direction = GENERATE("ccw", "cw");
+    const std::string reverse_internal = GENERATE("0", "1");
+    CAPTURE(wall_generator, wall_sequence, wall_direction, reverse_internal);
+
+    Model model;
+    Print print;
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"seam_position", "back"}, {"staggered_inner_seams", "1"}, {"wall_loops", "3"},
+                                   {"wall_generator", wall_generator}, {"wall_sequence", wall_sequence},
+                                   {"wall_direction", wall_direction}, {"overhang_reverse", reverse_internal},
+                                   {"overhang_reverse_internal_only", reverse_internal}, {"overhang_reverse_threshold", "0"}});
+    Test::init_print({TriangleMesh(its_make_cylinder(10, 1))}, print, model, config);
+    print.process();
+    const PrintObject &object = *print.get_object(0);
+    SeamPlacer placer;
+    placer.init(print, [] {});
+
+    // The first layer ignores the inner-outer-inner order. Of the next two, one is reversed.
+    size_t opposite_walls = 0;
+    for (size_t layer_idx : {1, 2}) {
+        const Layer *layer = object.layers()[layer_idx];
+        const Point center = get_extents(layer->lslices).center();
+        const ExtrusionEntityCollection walls = layer->get_region(0)->perimeters.flatten();
+        REQUIRE(walls.entities.size() == 3);
+
+        SeamPlacer::PlacedOuterWalls placed_outer_walls;
+        Vec2d previous_start = Vec2d::Zero();
+        double previous_direction = 0.;
+        bool previous_is_outer = false;
+        for (size_t i = 0; i < walls.entities.size(); ++i) {
+            const auto *loop = dynamic_cast<const ExtrusionLoop *>(walls.entities[i]);
+            REQUIRE(loop != nullptr);
+            ExtrusionLoop placed = *loop;
+            float overhang = 0.0f;
+            const auto *next = i + 1 < walls.entities.size() ? dynamic_cast<const ExtrusionLoop *>(walls.entities[i + 1]) : nullptr;
+            placer.place_seam(layer, placed, Point(0, 0), overhang, placed_outer_walls, next);
+            const Vec2d start = unscale(Point(placed.first_point() - center));
+            const double direction = placed.is_counter_clockwise() ? 1. : -1.;
+            const bool is_outer = loop->inset_idx == 0;
+            if (i > 0) {
+                // Moves into and out of the outer wall go its way, so the nozzle turns around on the inner walls.
+                const double advance = (is_outer ? direction : previous_direction) * std::atan2(cross2(previous_start, start), previous_start.dot(start)) * 10.;
+                CAPTURE(layer_idx, i, advance);
+                CHECK(advance > 0.1);
+                CHECK(advance < 3.);
+                CHECK((direction == previous_direction || is_outer || previous_is_outer));
+                opposite_walls += direction != previous_direction;
+            }
+            previous_start = start;
+            previous_direction = direction;
+            previous_is_outer = is_outer;
+        }
+    }
+    CHECK((opposite_walls > 0) == (reverse_internal == "1"));
+}
+
+TEST_CASE("Seams are picked on every loop of every object when init() places several objects at once", "[SeamPlacer]")
+{
+    // Random seams are picked by the workers of each object alone, and they finalize every loop. Sixteen objects make
+    // four tasks of four objects each.
+    const size_t object_count = 16;
+    std::vector<TriangleMesh> meshes;
+    for (size_t i = 0; i < object_count; ++ i)
+        meshes.emplace_back(its_make_cube(10, 10, 1));
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict("seam_position", "random"); // Random needs no visibility ray tracing.
+    Model model;
+    Print print;
+    Test::init_print(std::move(meshes), print, model, config);
+    REQUIRE(print.objects().size() == object_count);
+    print.process();
+
+    SeamPlacer placer;
+    placer.init(print, [] {});
+
+    size_t loops = 0, picked = 0;
+    for (const PrintObject *object : print.objects()) {
+        const std::vector<PrintObjectSeamData::LayerSeams> &layers = placer.m_seam_per_object.at(object).layers;
+        REQUIRE(layers.size() == object->layers().size());
+        for (const PrintObjectSeamData::LayerSeams &layer : layers)
+            for (const SeamPlacerImpl::Perimeter &perimeter : layer.perimeters) {
+                ++ loops;
+                if (perimeter.finalized)
+                    ++ picked;
+            }
+    }
+    REQUIRE(loops >= object_count);
+    CHECK(picked == loops);
 }
