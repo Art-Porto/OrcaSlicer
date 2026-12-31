@@ -441,7 +441,8 @@ inline bool operator==(const VendorProfile::PrinterModel& a, const VendorProfile
 {
     return a.id == b.id && a.name == b.name && a.model_id == b.model_id && a.technology == b.technology
         && a.family == b.family && a.variants == b.variants && a.default_materials == b.default_materials
-        && a.not_support_bed_types == b.not_support_bed_types && a.bed_model == b.bed_model
+        && a.not_support_bed_types == b.not_support_bed_types && a.default_bed_type == b.default_bed_type
+        && a.bed_model == b.bed_model
         && a.bed_texture == b.bed_texture && a.image_bed_type == b.image_bed_type
         && a.bottom_texture_end_name == b.bottom_texture_end_name
         && a.use_double_extruder_default_texture == b.use_double_extruder_default_texture
@@ -556,6 +557,7 @@ TEST_CASE("vendor profile fields survive a cache round-trip", "[VendorCache]")
     VendorProfile::PrinterModel model;
     model.id   = "AcmePro";
     model.name = "Acme Pro";
+    model.default_bed_type = "Textured PEI Plate";
     VendorProfile::PrinterVariant v0_4; v0_4.name = "0.4";
     model.variants.push_back(v0_4);
     vp.models.push_back(model);
@@ -574,6 +576,7 @@ TEST_CASE("vendor profile fields survive a cache round-trip", "[VendorCache]")
     REQUIRE(gvp.models.size() == 1);
     CHECK(gvp.models[0].id   == "AcmePro");
     CHECK(gvp.models[0].name == "Acme Pro");
+    CHECK(gvp.models[0].default_bed_type == "Textured PEI Plate");
     REQUIRE(gvp.models[0].variants.size() == 1);
     CHECK(gvp.models[0].variants[0].name  == "0.4");
 }
@@ -1108,6 +1111,27 @@ TEST_CASE("a cache with the wrong cache version is rejected", "[VendorCache]")
 
     PresetBundle out;
     REQUIRE(!out.load_vendor_cache(cache.string(), vid, Semver("1.0.0")));
+}
+
+TEST_CASE("a cache that ends before the default bed types still loads", "[VendorCache]")
+{
+    TempDir           tmp;
+    const std::string vid      = "Acme";
+    const std::string bed_type = "Textured PEI Plate";
+    const fs::path    cache    = tmp.path / "vendor.opc";
+
+    VendorMap vendors = one_vendor(vid);
+    VendorProfile::PrinterModel& model = vendors.at(vid).models.front();
+    model.default_bed_type = bed_type;
+    REQUIRE(save_one_vendor(cache.string(), vendors, vid, "1.0.0", {filament_entry(vid + " PLA")}));
+
+    // The bed types are a map of one entry, written as a count and two length-prefixed strings.
+    truncate_payload_and_fix_header(cache.string(), 3 * sizeof(uint64_t) + model.id.size() + bed_type.size());
+
+    PresetBundle out;
+    REQUIRE(out.load_vendor_cache(cache.string(), vid, Semver("1.0.0")));
+    CHECK(presets_for(out.filaments, vid).size() == 1);
+    CHECK(out.vendors.at(vid).models.front().default_bed_type.empty());
 }
 
 TEST_CASE("a cache truncated mid-blob is rejected", "[VendorCache]")
@@ -1690,10 +1714,13 @@ TEST_CASE("a cache rejected mid-body leaves the error count where it found it", 
         << R"({"version":"1.0.0","name":"Noisy","process_list":"not a list"})";
 
     write_vendor_tree(dirs.system, "Counted", "1.0.0");
-    // A cache that passes every stamp and then dies in the entries.
+    // A cache that passes every stamp and then ends early.
     REQUIRE(save_one_vendor((dirs.system / "Counted.opc").string(), one_vendor("Counted"), "Counted", "1.0.0",
                             {filament_entry("Counted PLA @0.4")}));
-    truncate_payload_and_fix_header((dirs.system / "Counted.opc").string(), 8);
+    // The cut takes the empty map of default bed types and the error count before it.
+    truncate_payload_and_fix_header((dirs.system / "Counted.opc").string(), 2 * sizeof(uint64_t));
+    PresetBundle probe;
+    REQUIRE_FALSE(probe.load_vendor_cache((dirs.system / "Counted.opc").string(), "Counted", Semver(1, 0, 0)));
 
     PresetBundle bundle;
     bundle.set_generate_vendor_caches(true);
@@ -2258,21 +2285,26 @@ TEST_CASE("a G-code template that states no instantiation is included, not loade
     InstallDirs dirs;
     write_full_vendor_tree(dirs.system, "Acme", "1.0.0");
     const fs::path start = dirs.system / "Acme" / "machine" / "start.json";
+    const auto check_included = [&dirs]() {
+        PresetBundle bundle;
+        bundle.load_vendor_configs_from_json(dirs.system.string(), "Acme", PresetBundle::LoadSystem,
+                                             ForwardCompatibilitySubstitutionRule::EnableSilent);
+        CHECK(bundle.error_count() == 0);
+        const Preset* pr = bundle.printers.find_preset("Acme 0.4 nozzle", false);
+        REQUIRE(pr != nullptr);
+        CHECK(pr->config.opt_string("machine_start_gcode") == "G28 ; template");
+        CHECK(presets_for(bundle.printers, "Acme").size() == 1);
+    };
+
     SECTION("named as G-code") {
         std::ofstream(start.string()) << R"({"type":"machine","name":"Acme 0.4 template machine_start_gcode","from":"system",)"
                                       << R"("machine_start_gcode":"G28 ; template"})";
+        check_included();
     }
     SECTION("not named, so included by its name in the vendor index") {
         std::ofstream(start.string()) << R"({"type":"machine","from":"system","machine_start_gcode":"G28 ; template"})";
+        check_included();
     }
-    PresetBundle bundle;
-    bundle.load_vendor_configs_from_json(dirs.system.string(), "Acme", PresetBundle::LoadSystem,
-                                         ForwardCompatibilitySubstitutionRule::EnableSilent);
-    CHECK(bundle.error_count() == 0);
-    const Preset* pr = bundle.printers.find_preset("Acme 0.4 nozzle", false);
-    REQUIRE(pr != nullptr);
-    CHECK(pr->config.opt_string("machine_start_gcode") == "G28 ; template");
-    CHECK(presets_for(bundle.printers, "Acme").size() == 1);
 }
 
 TEST_CASE("a sub-file that fails to parse leaves the ones listed before it installed", "[VendorCache]")
