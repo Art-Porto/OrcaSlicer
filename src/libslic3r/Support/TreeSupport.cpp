@@ -1237,7 +1237,10 @@ void TreeSupport::detect_overhangs(bool check_support_necessity/* = false*/)
         if (lower_layer == nullptr)
             sharp_tail_overhangs = layer->sharp_tails;
         else {
-            ExPolygons lower_layer_expanded = offset_ex(lower_layer->lslices_extrudable, SCALED_RESOLUTION);
+            // Only where the sharp tail grows past the threshold, as for a normal overhang: growth within it prints
+            // like any other wall, and a small piece standing on the bed that flares slightly needs no support.
+            ExPolygons lower_layer_expanded = offset_ex(lower_layer->lslices_extrudable, scale_(lower_layer->height / tan(threshold_rad)),
+                                                        SUPPORT_SURFACES_OFFSET_PARAMETERS);
             for (size_t i = 0; i < layer->sharp_tails_height.size();i++) {
                 ExPolygons areas = diff_clipped({ layer->sharp_tails[i]}, lower_layer_expanded);
                 float accum_height = layer->sharp_tails_height[i];
