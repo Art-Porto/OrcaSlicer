@@ -609,7 +609,7 @@ static wxColour extruder_group_chip_bg()
 
 // Interactive title row for the sidebar extruder cards: "<title> ( <count> ) [edit]". The count shows the
 // extruder's physical nozzle count on multi-nozzle printers (hidden elsewhere, SetCount(-1)), and the
-// trailing button opens the manual nozzle-count editor when enabled (a plain dot otherwise).
+// trailing button opens the manual nozzle-count editor and is hidden when there is no count or it can't be edited.
 class HoverLabel : public wxPanel
 {
 public:
@@ -641,6 +641,7 @@ public:
 
         m_hover_btn = new ScalableButton(this, wxID_ANY, "edit_12px", wxEmptyString, FromDIP(wxSize(12,12)), wxDefaultPosition, wxBU_EXACTFIT | wxNO_BORDER, false, 12);
         m_hover_btn->SetBackgroundColour(extruder_group_chip_bg());
+        m_hover_btn->Hide();
         m_hover_btn->Bind(wxEVT_COMMAND_BUTTON_CLICKED, [this](auto &evt) {
             if (m_enabled && m_hover_on_click)
                 m_hover_on_click();
@@ -662,7 +663,8 @@ public:
     void EnableEdit(bool enable)
     {
         m_enabled = enable;
-        //m_hover_btn->SetBitmap_(enable ? "edit_12px" : "dot"); // it causes crash if icon sizes not matches
+        UpdateEditButton();
+        UpdateSizing();
     }
 
     void SetOnHoverClick(std::function<void()> on_click) { m_hover_on_click = std::move(on_click); }
@@ -673,14 +675,13 @@ public:
             m_count->Hide();
             m_brace_left->Hide();
             m_brace_right->Hide();
-            m_hover_btn->Hide();
         } else {
             m_count->SetLabel(wxString::Format("%d", count));
             m_count->Show();
             m_brace_left->Show();
             m_brace_right->Show();
-            m_hover_btn->Show();
         }
+        UpdateEditButton();
         UpdateSizing();
     }
 
@@ -708,6 +709,8 @@ public:
     }
 
 private:
+    void UpdateEditButton() { m_hover_btn->Show(m_enabled && m_count->IsShown()); }
+
     // Content changed: the cached best size (ours and, transitively, our ancestors') is stale,
     // and the parent must re-lay this row or the sizer keeps allocating the old width.
     void UpdateSizing()
@@ -3761,10 +3764,14 @@ void Sidebar::on_change_color_mode(bool is_dark) {
 
 void Sidebar::create_printer_preset()
 {
+    const GUI_App::SelectedPrinter previous_printer = wxGetApp().selected_printer();
     CreatePrinterPresetDialog dlg(wxGetApp().mainframe);
     int                       res = dlg.ShowModal();
     if (wxID_OK == res) {
-        wxGetApp().load_current_presets();
+        // on_printer_preset_replaced() does nothing when the dialog overwrote the selected preset.
+        if (wxGetApp().preset_bundle->printers.get_selected_preset_name() == previous_printer.preset_name)
+            wxGetApp().load_current_presets();
+        wxGetApp().on_printer_preset_replaced(previous_printer);
         wxGetApp().mainframe->update_side_preset_ui();
         update_ui_from_settings();
         update_all_preset_comboboxes();
@@ -3774,6 +3781,8 @@ void Sidebar::create_printer_preset()
             p->editing_filament = -1;
             if (p->combo_printer->switch_to_tab()) p->editing_filament = 0;
         }
+    } else if (!dlg.existing_preset().empty()) {
+        wxGetApp().get_tab(Preset::TYPE_PRINTER)->select_preset(dlg.existing_preset());
     }
 }
 
@@ -11643,12 +11652,18 @@ void Plater::priv::reset(bool apply_presets_change, bool reload_presets)
     project.reset();
 
     wxGetApp().sidebar().printer_combox()->clear_selected_dev_id();
+    const GUI_App::SelectedPrinter previous = wxGetApp().selected_printer();
     //BBS: reset all project embedded presets
-    wxGetApp().preset_bundle->reset_project_embedded_presets();
+    wxGetApp().preset_bundle->reset_project_embedded_presets(*wxGetApp().app_config);
+    auto *printer_tab = dynamic_cast<TabPrinter *>(wxGetApp().get_tab(Preset::TYPE_PRINTER));
+    if (printer_tab != nullptr && (apply_presets_change || reload_presets))
+        printer_tab->m_printer_switched = wxGetApp().preset_bundle->printers.get_selected_preset_name() != previous.preset_name;
     if (apply_presets_change)
         wxGetApp().apply_keeped_preset_modifications();
     else if (reload_presets)
         wxGetApp().load_current_presets(false, false);
+    if (printer_tab != nullptr && (apply_presets_change || reload_presets))
+        printer_tab->on_volume_types_replaced(previous.volume_types, previous.flushing_types);
 
     //BBS
     model.calib_pa_pattern.reset();
@@ -12277,7 +12292,6 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
             _u8L("The custom filament grouping was changed because a filament can no longer print from its hotend. Check the grouping before you print."));
     }
 
-    Print::ApplyStatus invalidated;
     const auto& preset_bundle = wxGetApp().preset_bundle;
     // What the printer reports loaded at each rack hotend feeds Auto For Match on a hotend rack and nothing else, so any
     // other printer or mode gets an empty list and a spool change doesn't invalidate its slice. Set before the extruder
@@ -12290,20 +12304,30 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
             nozzle_loaded = get_nozzle_loaded_filament_info();
         background_process.fff_print()->set_nozzle_loaded_filament_info(nozzle_loaded);
     }
-    if (preset_bundle->get_printer_extruder_count() > 1) {
-        PartPlate* cur_plate = background_process.get_current_plate();
-        std::vector<int> f_maps = cur_plate->get_real_filament_maps(preset_bundle->project_config);
-        std::vector<int> f_volume_maps = cur_plate->get_filament_volume_maps();
-        if (f_volume_maps.empty()) {
-            f_volume_maps = preset_bundle->get_default_nozzle_volume_types_for_filaments(f_maps);
+    auto apply_to_print = [this, &preset_bundle]() {
+        if (preset_bundle->get_printer_extruder_count() > 1) {
+            PartPlate* cur_plate = background_process.get_current_plate();
+            std::vector<int> f_maps = cur_plate->get_real_filament_maps(preset_bundle->project_config);
+            std::vector<int> f_volume_maps = cur_plate->get_filament_volume_maps();
+            if (f_volume_maps.empty()) {
+                f_volume_maps = preset_bundle->get_default_nozzle_volume_types_for_filaments(f_maps);
+            }
+            // Set the device filament info before Print::apply: it compares the payload and invalidates the
+            // grouping steps when the AMS material inventory changed, so apply must see it in the same pass.
+            background_process.fff_print()->set_extruder_filament_info(get_extruder_filament_info());
+            return background_process.apply(this->model, preset_bundle->full_config(false, f_maps, f_volume_maps));
         }
-        // Set the device filament info before Print::apply: it compares the payload and invalidates the
-        // grouping steps when the AMS material inventory changed, so apply must see it in the same pass.
-        background_process.fff_print()->set_extruder_filament_info(get_extruder_filament_info());
-        invalidated = background_process.apply(this->model, preset_bundle->full_config(false, f_maps, f_volume_maps));
+        return background_process.apply(this->model, preset_bundle->full_config(false));
+    };
+    Print::ApplyStatus invalidated = apply_to_print();
+    // Orca: place the plate's prime tower for what the print now holds before it is validated, as reload_scene()
+    // does. A thinner layer, from the preset, a variable layer height or a layer range, grows the tower past where
+    // it stands, and most of those edits reach here with no scene reload. The print takes the new position too.
+    if (const Print *print = background_process.fff_print(); print != nullptr && print->has_wipe_tower() && !print->is_step_done(psWipeTower) &&
+        background_process.get_current_plate()->fit_wipe_tower_estimate(preset_bundle->full_config(), preset_bundle->project_config)) {
+        invalidated = std::max(invalidated, apply_to_print());
+        view3D->reload_scene(false);
     }
-    else
-        invalidated = background_process.apply(this->model, preset_bundle->full_config(false));
 
     if ((invalidated == Print::APPLY_STATUS_CHANGED) || (invalidated == Print::APPLY_STATUS_INVALIDATED))
         // BBS: add only gcode mode
@@ -16365,6 +16389,8 @@ void Plater::priv::take_snapshot(const std::string& snapshot_name, const UndoRed
     UndoRedo::SnapshotData snapshot_data;
     snapshot_data.snapshot_type      = snapshot_type;
     snapshot_data.printer_technology = this->printer_technology;
+    snapshot_data.nozzle_volume_types =
+        wxGetApp().preset_bundle->project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values;
     if (this->view3D->is_layers_editing_enabled())
         snapshot_data.flags |= UndoRedo::SnapshotData::VARIABLE_LAYER_EDITING_ACTIVE;
     if (this->sidebar->obj_list()->is_selected(itSettings)) {
@@ -16541,6 +16567,9 @@ void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator 
     unsigned int new_flags = it_snapshot->snapshot_data.flags;
     UndoRedo::SnapshotData top_snapshot_data;
     top_snapshot_data.printer_technology = this->printer_technology;
+    const std::vector<int> volume_types =
+        wxGetApp().preset_bundle->project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values;
+    top_snapshot_data.nozzle_volume_types = volume_types;
     if (this->view3D->is_layers_editing_enabled())
         top_snapshot_data.flags |= UndoRedo::SnapshotData::VARIABLE_LAYER_EDITING_ACTIVE;
     if (this->sidebar->obj_list()->is_selected(itSettings)) {
@@ -16578,6 +16607,14 @@ void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator 
         this->partplate_list.remap_custom_gcodes(plate_ids_before);
         if (jump_in_main_stack)
             this->replay_filament_switches(time_before_jump, snapshot_copy.timestamp);
+        // The jump brings back the flow type of each plate's filaments, which is outdated for an extruder that got another
+        // flow type since. Writing it for the other extruders too could make a sliced plate need slicing again.
+        const std::vector<int> &snapshot_types = snapshot_copy.snapshot_data.nozzle_volume_types;
+        for (size_t idx = 0; idx < volume_types.size(); ++idx) {
+            const bool changed = idx >= snapshot_types.size() || volume_types[idx] != snapshot_types[idx];
+            if (changed && volume_types[idx] != int(nvtHybrid)) // a Hybrid extruder can hold nozzles of several types
+                q->update_filament_volume_map(int(idx), volume_types[idx]);
+        }
         if (printer_technology_changed) {
             // Switch to the other printer technology. Switch to the last printer active for that particular technology.
             AppConfig *app_config = wxGetApp().app_config;
